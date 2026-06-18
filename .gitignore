@@ -1,6 +1,19 @@
-node_modules
-dist
+# Dependências
+node_modules/
+**/node_modules/
+
+# Builds
+dist/
+**/dist/
+
+# Arquivos de ambiente
 .env
+**/.env
 .env.local
-.DS_Store
+
+# Logs
 *.log
+
+# Sistema
+.DS_Store
+Thumbs.db
