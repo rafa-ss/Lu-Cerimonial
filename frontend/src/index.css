@@ -4,8 +4,26 @@
 
 @layer base {
   body {
-    @apply bg-slate-50 text-slate-800;
+    @apply bg-[#FAF6EE] text-slate-800 dark:bg-dark-300 dark:text-slate-100 transition-colors duration-300;
   }
+}
+
+/* 
+  LUXURY WEDDING BRAND THEME OVERRIDES (Creme, Champagne, Gold & Rose)
+  Forces plain slate/white backgrounds to render as our beautiful cream/off-white paper palette!
+*/
+.bg-slate-50 {
+  background-color: #FAF6EE !important; /* Champagne/Creme background */
+}
+.dark .bg-slate-50 {
+  background-color: #121212 !important; /* Deep charcoal background in Dark Mode */
+}
+
+.bg-white {
+  background-color: #FCFAF5 !important; /* Invitation Off-White Paper background */
+}
+.dark .bg-white {
+  background-color: #1a1a1a !important; /* Dark Grafite card in Dark Mode */
 }
 
 /* Custom scrollbar */
@@ -14,8 +32,8 @@
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  @apply bg-slate-100;
+  @apply bg-[#FAF6EE] dark:bg-dark-300;
 }
 ::-webkit-scrollbar-thumb {
-  @apply bg-slate-300 rounded-full hover:bg-slate-400;
+  @apply bg-rose-200 dark:bg-dark-100 rounded-full hover:bg-rose-300 dark:hover:bg-gold-600/30;
 }

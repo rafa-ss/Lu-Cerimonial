@@ -1,36 +1,70 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Search, Calendar, Users, Award, Sparkles, MapPin, UserCheck, AlertCircle, X, Check } from 'lucide-react';
+import { Search, Calendar, Users, Award, Sparkles, MapPin, UserCheck, AlertCircle, X, Check, Wifi, WifiOff, RefreshCw } from 'lucide-react';
 import api from '../services/api';
 import Button from '../components/Button';
+import { queueOfflineAction, synchronizeOfflineQueue, getOfflineQueue } from '../services/offlineSync';
 
 const Reception = () => {
   const queryClient = useQueryClient();
   const [selectedEventId, setSelectedEventId] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
   const [successAlert, setSuccessAlert] = useState('');
+  
+  // Connection states
+  const [isOnline, setIsOnline] = useState(navigator.onLine);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [pendingQueueCount, setPendingQueueCount] = useState(0);
 
-  // 1. Fetch Events list
+  // Update pending queue items count
+  const updateQueueCount = () => {
+    setPendingQueueCount(getOfflineQueue().length);
+  };
+
+  // 1. Fetch Events list (with local cache fallback)
   const { data: events = [], isLoading: isEventsLoading } = useQuery({
     queryKey: ['reception-events'],
     queryFn: async () => {
-      const response = await api.get('/events');
-      return Array.isArray(response.data) ? response.data : [];
+      try {
+        const response = await api.get('/events');
+        const data = Array.isArray(response.data) ? response.data : [];
+        localStorage.setItem('lu_cerimonial_cache_events', JSON.stringify(data));
+        return data;
+      } catch (err) {
+        console.warn('[Offline Sync] Falha ao carregar eventos do servidor. Tentando cache local...', err.message);
+        const cached = localStorage.getItem('lu_cerimonial_cache_events');
+        return cached ? JSON.parse(cached) : [];
+      }
     }
   });
 
-  // 2. Fetch Guests for Selected Event
+  // 2. Fetch Guests for Selected Event (with premium offline cache fallback)
   const { data: guests = [], isLoading: isGuestsLoading } = useQuery({
     queryKey: ['reception-guests', selectedEventId],
     queryFn: async () => {
       if (!selectedEventId) return [];
-      const response = await api.get(`/events/${selectedEventId}/guests`);
-      return Array.isArray(response.data) ? response.data : [];
+      const cacheKey = `lu_cerimonial_cache_guests_${selectedEventId}`;
+      
+      try {
+        const response = await api.get(`/events/${selectedEventId}/guests`);
+        const data = Array.isArray(response.data) ? response.data : [];
+        // Save to offline cache
+        localStorage.setItem(cacheKey, JSON.stringify(data));
+        return data;
+      } catch (err) {
+        console.warn('[Offline Sync] Falha ao carregar convidados do servidor. Tentando cache local...', err.message);
+        const cached = localStorage.getItem(cacheKey);
+        if (cached) {
+          console.log('[Offline Sync] Carregado convidados do cache local.');
+          return JSON.parse(cached);
+        }
+        throw err;
+      }
     },
     enabled: !!selectedEventId
   });
 
-  // 3. Mutation to toggle guest check-in
+  // 3. Mutation to toggle guest check-in (Online mode)
   const toggleCheckInMutation = useMutation({
     mutationFn: async ({ id, checkedIn }) => {
       const response = await api.patch(`/guests/${id}/checkin`, { checkedIn });
@@ -41,20 +75,64 @@ const Reception = () => {
       queryClient.invalidateQueries({ queryKey: ['event-guests', selectedEventId] });
       setSuccessAlert(data.message);
       setTimeout(() => setSuccessAlert(''), 3000);
+      updateQueueCount();
     },
     onError: (err) => {
       alert(err.response?.data?.message || 'Erro ao realizar check-in.');
     }
   });
 
+  // 4. Background Sync Monitor Effect
+  useEffect(() => {
+    updateQueueCount();
+
+    const handleOnline = async () => {
+      setIsOnline(true);
+      setIsSyncing(true);
+      
+      try {
+        const result = await synchronizeOfflineQueue();
+        if (result.count > 0) {
+          setSuccessAlert(`Sincronização concluída! ${result.count} check-ins offline foram salvos no servidor.`);
+          setTimeout(() => setSuccessAlert(''), 4000);
+        }
+      } catch (e) {
+        console.error('Erro na sincronização automática:', e);
+      } finally {
+        setIsSyncing(false);
+        updateQueueCount();
+        if (selectedEventId) {
+          queryClient.invalidateQueries({ queryKey: ['reception-guests', selectedEventId] });
+        }
+      }
+    };
+
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    // Run sync check on mount if online
+    if (navigator.onLine) {
+      handleOnline();
+    }
+
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [selectedEventId, queryClient]);
+
   const selectedEvent = Array.isArray(events) ? events.find(e => e._id === selectedEventId) : null;
 
-  // 4. Split guests into pending vs confirmed, filter, and sort both in strict alphabetical order (A-Z)
+  // 5. Split guests into pending vs confirmed, filter, and sort both in strict alphabetical order (A-Z)
   const getProcessedLists = () => {
     const term = String(searchTerm).toLowerCase().trim();
     const allGuests = Array.isArray(guests) ? guests : [];
 
-    // Filter pending guests (checkedIn === false)
+    // Filter pending guests
     const pendingGuests = allGuests.filter(g => g && !g.checkedIn && (
       !term || 
       String(g.nome || '').toLowerCase().includes(term) ||
@@ -62,7 +140,7 @@ const Reception = () => {
       String(g.observacoes || '').toLowerCase().includes(term)
     ));
 
-    // Filter confirmed guests (checkedIn === true)
+    // Filter confirmed guests
     const confirmedGuests = allGuests.filter(g => g && g.checkedIn && (
       !term || 
       String(g.nome || '').toLowerCase().includes(term) ||
@@ -91,7 +169,7 @@ const Reception = () => {
     ? guests.reduce((sum, g) => sum + (g ? Number(g.acompanhantes || 0) : 0), 0) 
     : 0;
   
-  // Confirmed people count (Checked in guests + companions of checked-in guests)
+  // Confirmed people count
   const totalCheckedInPeople = Array.isArray(guests)
     ? guests.filter(g => g && g.checkedIn).reduce((sum, g) => sum + 1 + Number(g.acompanhantes || 0), 0)
     : 0;
@@ -122,8 +200,76 @@ const Reception = () => {
     return isNaN(d.getTime()) ? 'Check-in Ativo' : `Entrada: ${d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`;
   };
 
+  // HYBRID OFFLINE-FIRST CHECKIN TOGGLE HANDLER (Masterpiece)
   const handleCheckInToggle = (guestId, currentStatus) => {
-    toggleCheckInMutation.mutate({ id: guestId, checkedIn: !currentStatus });
+    const cacheKey = `lu_cerimonial_cache_guests_${selectedEventId}`;
+
+    if (!isOnline) {
+      // 1. Device is offline: Queue the action locally
+      queueOfflineAction({
+        type: 'checkin',
+        guestId,
+        checkedIn: !currentStatus
+      });
+
+      // 2. Optimistically update TanStack Query cache in React memory so UI shifts instantly!
+      queryClient.setQueryData(['reception-guests', selectedEventId], (oldGuests) => {
+        const list = Array.isArray(oldGuests) ? oldGuests : [];
+        return list.map(g => {
+          if (g && g._id === guestId) {
+            return {
+              ...g,
+              checkedIn: !currentStatus,
+              checkedInAt: !currentStatus ? new Date().toISOString() : null
+            };
+          }
+          return g;
+        });
+      });
+
+      // 3. Update localStorage cache so that physical browser reloads don't lose the check-in!
+      const cached = localStorage.getItem(cacheKey);
+      if (cached) {
+        const list = JSON.parse(cached);
+        const updatedList = list.map(g => {
+          if (g && g._id === guestId) {
+            return {
+              ...g,
+              checkedIn: !currentStatus,
+              checkedInAt: !currentStatus ? new Date().toISOString() : null
+            };
+          }
+          return g;
+        });
+        localStorage.setItem(cacheKey, JSON.stringify(updatedList));
+      }
+
+      setSuccessAlert(!currentStatus ? 'Entrada salva offline!' : 'Entrada desfeita offline!');
+      setTimeout(() => setSuccessAlert(''), 3000);
+      updateQueueCount();
+
+    } else {
+      // Device is online: perform standard backend API trigger
+      toggleCheckInMutation.mutate({ id: guestId, checkedIn: !currentStatus });
+    }
+  };
+
+  const triggerManualSync = async () => {
+    if (!isOnline) {
+      alert('Seu dispositivo continua desconectado da internet. Conecte-se para sincronizar.');
+      return;
+    }
+    setIsSyncing(true);
+    const result = await synchronizeOfflineQueue();
+    setIsSyncing(false);
+    updateQueueCount();
+    if (result.count > 0) {
+      setSuccessAlert(`Sincronizado! ${result.count} check-ins enviados.`);
+      setTimeout(() => setSuccessAlert(''), 3000);
+      queryClient.invalidateQueries({ queryKey: ['reception-guests', selectedEventId] });
+    } else {
+      alert('Tudo sincronizado! Nenhuma ação pendente na fila.');
+    }
   };
 
   return (
@@ -135,14 +281,40 @@ const Reception = () => {
             <Sparkles className="h-5.5 w-5.5 text-gold-400 animate-pulse" />
             <span>Recepção e Check-in de Convidados</span>
           </h2>
-          <p className="text-sm text-slate-400 dark:text-slate-500 font-medium">Controle de portaria eletrônica e check-in integrado de mesas reservadas.</p>
+          <p className="text-sm text-slate-400 dark:text-slate-500 font-medium">Controle de portaria eletrônica e check-in integrado offline-first.</p>
+        </div>
+
+        {/* Network Status & Queue Badge Widget */}
+        <div className="flex items-center gap-2.5 flex-wrap">
+          {isOnline ? (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-150 dark:bg-emerald-950/20 dark:text-emerald-400 dark:border-emerald-900/30 shadow-sm">
+              <Wifi className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+              <span>Conectado</span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold bg-amber-50 text-amber-700 border border-amber-200 dark:bg-dark-200 dark:text-gold-450 dark:border-dark-100 shadow-sm animate-pulse">
+              <WifiOff className="h-4 w-4 text-amber-600 dark:text-gold-400" />
+              <span>Modo Offline Ativo</span>
+            </span>
+          )}
+
+          {pendingQueueCount > 0 && (
+            <button
+              onClick={triggerManualSync}
+              disabled={isSyncing}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-rose-50 text-rose-600 hover:bg-rose-100 border border-rose-150 dark:bg-rose-950/20 dark:text-rose-400 dark:border-rose-900/30 transition-all focus:outline-none"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+              <span>{pendingQueueCount} Pendente{pendingQueueCount > 1 ? 's' : ''} para Sincronizar</span>
+            </button>
+          )}
         </div>
       </div>
 
       {/* Floating toast notification */}
       {successAlert && (
-        <div className="bg-emerald-50 border-l-4 border-emerald-500 p-3 rounded-lg text-xs font-semibold text-emerald-700 flex items-center gap-1.5 animate-fadeIn fixed bottom-5 right-5 z-50 shadow-lg">
-          <Check className="h-4.5 w-4.5 text-emerald-600 shrink-0" />
+        <div className="bg-[#261C1B] border-l-4 border-gold-450 p-4 rounded-xl text-xs font-bold text-white flex items-center gap-2 animate-fadeIn fixed bottom-5 right-5 z-50 shadow-2xl max-w-sm border border-gold-500/20">
+          <Check className="h-5 w-5 text-gold-400 shrink-0" />
           <span>{successAlert}</span>
         </div>
       )}
@@ -188,7 +360,7 @@ const Reception = () => {
             </div>
             <div className="flex items-center gap-2">
               <Users className="h-4.5 w-4.5 text-rose-500 dark:text-gold-400 shrink-0" />
-              <span>Presentes: <strong className="text-slate-750 dark:text-slate-200">{totalCheckedInPeople}</strong> de <strong className="text-slate-700 dark:text-slate-300">{totalExpectedPeople}</strong> ({totalCheckedInCount} de {totalGuestsCount} convites)</span>
+              <span>Presentes: <strong className="text-slate-755 dark:text-slate-200">{totalCheckedInPeople}</strong> de <strong className="text-slate-700 dark:text-slate-300">{totalExpectedPeople}</strong> ({totalCheckedInCount} de {totalGuestsCount} convites)</span>
             </div>
           </div>
         )}
@@ -232,7 +404,7 @@ const Reception = () => {
             </div>
 
             {isGuestsLoading ? (
-              <div className="flex justify-center py-8 height">
+              <div className="flex justify-center py-8">
                 <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-rose-500" />
               </div>
             ) : pendingSorted.length === 0 ? (
@@ -240,13 +412,17 @@ const Reception = () => {
                 <p className="text-sm text-slate-400 dark:text-slate-500 font-medium">Nenhum convidado pendente com os termos pesquisados.</p>
               </div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
-                {pendingSorted.slice(0, 4).map((guest) => {
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                {pendingSorted.map((guest) => {
                   const tableHighlight = guest.mesa || getTableHighlight(guest.observacoes);
+                  const isSyncPending = getOfflineQueue().some(item => item.type === 'checkin' && item.guestId === guest._id);
+                  
                   return (
                     <div
                       key={guest._id}
-                      className="bg-white border border-slate-100 rounded-2xl p-6 shadow-sm hover:shadow-md transition-all flex flex-col justify-between dark:bg-dark-200 dark:border-dark-100 relative overflow-hidden"
+                      className={`border rounded-2xl p-6 shadow-sm hover:shadow-md transition-all flex flex-col justify-between relative overflow-hidden dark:bg-dark-200 dark:border-dark-100 ${
+                        isSyncPending ? 'border-amber-250 dark:border-amber-900/30' : 'border-slate-100'
+                      }`}
                     >
                       {tableHighlight && (
                         <div className="absolute right-0 top-0 bg-gold-400 text-slate-900 font-extrabold text-[10px] px-3 py-1 rounded-bl-xl uppercase tracking-widest shadow-sm">
@@ -259,10 +435,18 @@ const Reception = () => {
                           <h4 className="text-lg font-extrabold text-slate-800 dark:text-white tracking-tight leading-snug">
                             {guest.nome}
                           </h4>
-                          
+                          <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider mt-1">
+                            <Award className="h-3.5 w-3.5 text-rose-500 dark:text-gold-400" />
+                            <span>Convidado Principal</span>
+                          </span>
                         </div>
 
-                      
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs text-slate-500 dark:text-slate-400 font-semibold">Acompanhantes:</span>
+                          <span className="inline-flex items-center px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-450 dark:bg-dark-100 dark:text-slate-400">
+                            {guest.acompanhantes > 0 ? `+ ${guest.acompanhantes} pessoas` : 'Sem acompanhantes'}
+                          </span>
+                        </div>
 
                         {guest.observacoes && (
                           <div className="pt-3 border-t border-slate-50 dark:border-dark-100 space-y-1 text-xs text-slate-600 dark:text-slate-400">
@@ -280,7 +464,6 @@ const Reception = () => {
                           variant="primary"
                           size="sm"
                           onClick={() => handleCheckInToggle(guest._id, false)}
-                          loading={toggleCheckInMutation.isPending && toggleCheckInMutation.variables?.id === guest._id}
                         >
                           Confirmar Entrada
                         </Button>
@@ -308,61 +491,78 @@ const Reception = () => {
                 <p className="text-sm text-slate-400 dark:text-slate-500 font-medium">Nenhuma entrada confirmada registrada ainda.</p>
               </div>
             ) : (
-              <div className="overflow-hidden rounded-2xl border border-emerald-200 dark:border-emerald-900">
-  <div className="grid grid-cols-12 bg-emerald-100 dark:bg-emerald-950/30 px-4 py-3 text-xs font-bold uppercase tracking-wider">
-    <div className="col-span-4">Nome</div>
-    <div className="col-span-2">Mesa</div>
-    <div className="col-span-2">Acompanhantes</div>
-    <div className="col-span-2">Horário</div>
-    <div className="col-span-2 text-center">Ação</div>
-  </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                {confirmedSorted.map((guest) => {
+                  const tableHighlight = guest.mesa || getTableHighlight(guest.observacoes);
+                  const isSyncPending = getOfflineQueue().some(item => item.type === 'checkin' && item.guestId === guest._id);
+                  
+                  return (
+                    <div
+                      key={guest._id}
+                      className={`border rounded-2xl p-6 shadow-sm hover:shadow-md transition-all flex flex-col justify-between relative overflow-hidden dark:bg-emerald-950/5 dark:border-emerald-900/25 ${
+                        isSyncPending 
+                          ? 'bg-amber-50/40 border-amber-250 dark:bg-amber-950/5 dark:border-amber-900/35' 
+                          : 'bg-emerald-50/40 border-emerald-200'
+                      }`}
+                    >
+                      {tableHighlight && (
+                        <div className={`absolute right-0 top-0 font-extrabold text-[10px] px-3 py-1 rounded-bl-xl uppercase tracking-widest shadow-sm ${
+                          isSyncPending ? 'bg-amber-400 text-slate-900' : 'bg-emerald-500 text-white'
+                        }`}>
+                          {String(tableHighlight).startsWith('Mesa') ? tableHighlight : `Mesa ${tableHighlight}`}
+                        </div>
+                      )}
 
-  {confirmedSorted.map((guest) => {
-    const tableHighlight = guest.mesa || getTableHighlight(guest.observacoes);
+                      <div className="space-y-4">
+                        {/* Guest Name */}
+                        <div>
+                          <h4 className={`text-lg font-extrabold tracking-tight leading-snug ${
+                            isSyncPending 
+                              ? 'text-amber-800 dark:text-amber-400' 
+                              : 'text-emerald-900 dark:text-emerald-450'
+                          }`}>
+                            {guest.nome}
+                          </h4>
+                          <span className={`inline-flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider mt-1 ${
+                            isSyncPending ? 'text-amber-600' : 'text-emerald-700'
+                          }`}>
+                            <Check className="h-3.5 w-3.5" />
+                            <span>{isSyncPending ? 'Presença Salva no Aparelho (Pendente)' : 'Presença Confirmada'}</span>
+                          </span>
+                        </div>
 
-    return (
-      <div
-        key={guest._id}
-        className="grid grid-cols-12 px-4 py-3 border-t border-emerald-100 dark:border-emerald-900/30 hover:bg-emerald-50 dark:hover:bg-emerald-950/20 items-center"
-      >
-        <div className="col-span-4">
-          <p className="font-semibold text-emerald-900 dark:text-emerald-400">
-            {guest.nome}
-          </p>
-        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-semibold">Acompanhantes:</span>
+                          <span className="inline-flex items-center px-3 py-1 rounded-full text-xs font-bold bg-[#FAF6EE] text-slate-700 dark:bg-dark-100 dark:text-slate-350">
+                            {guest.acompanhantes > 0 ? `+ ${guest.acompanhantes} pessoas` : 'Sem acompanhantes'}
+                          </span>
+                        </div>
 
-        <div className="col-span-2">
-          {tableHighlight ? `Mesa ${tableHighlight}` : '-'}
-        </div>
+                        {guest.observacoes && (
+                          <div className="pt-3 border-t border-slate-100 dark:border-dark-100 space-y-1 text-xs">
+                            <p className="font-bold uppercase tracking-widest text-[9px] text-slate-400 dark:text-slate-500">Notas:</p>
+                            <p className="bg-white/80 dark:bg-dark-100/50 p-2 rounded-lg border border-slate-100 dark:border-dark-50 italic">
+                              {guest.observacoes}
+                            </p>
+                          </div>
+                        )}
+                      </div>
 
-        <div className="col-span-2">
-          {guest.acompanhantes > 0
-            ? `+${guest.acompanhantes}`
-            : 'Nenhum'}
-        </div>
-
-        <div className="col-span-2 text-xs">
-          {formatCheckInTime(guest.checkedInAt)}
-        </div>
-
-        <div className="col-span-2 text-center">
-          <button
-            onClick={() => handleCheckInToggle(guest._id, true)}
-            className="text-red-500 hover:text-red-700 font-semibold"
-          >
-            Desfazer
-          </button>
-        </div>
-
-        {guest.observacoes && (
-          <div className="col-span-12 mt-2 text-xs text-slate-500 italic">
-            Obs: {guest.observacoes}
-          </div>
-        )}
-      </div>
-    );
-  })}
-</div>
+                      <div className="mt-5 pt-3 border-t border-slate-100 dark:border-dark-100 flex items-center justify-between text-xs">
+                        <span className="text-[10px] text-slate-500 dark:text-slate-400 font-bold uppercase tracking-widest">
+                          {isSyncPending ? 'Sem Conexão' : formatCheckInTime(guest.checkedInAt)}
+                        </span>
+                        <button
+                          onClick={() => handleCheckInToggle(guest._id, true)}
+                          className="text-[10px] text-red-500 hover:text-red-700 hover:underline font-bold uppercase tracking-wider focus:outline-none transition-colors"
+                        >
+                          Desfazer Entrada
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
         </div>

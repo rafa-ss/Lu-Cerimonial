@@ -6,13 +6,6 @@ import { useAuth } from '../context/AuthContext';
 
 const Layout = () => {
   const { user, loading } = useAuth();
-  
-  // Persist sidebar collapsed preference
-  const [isCollapsed, setIsCollapsed] = useState(() => {
-    const saved = localStorage.getItem('sidebar_collapsed');
-    return saved ? JSON.parse(saved) : false;
-  });
-
   const [isMobileOpen, setIsMobileOpen] = useState(false);
 
   // Manage Dark / Light Theme
@@ -20,10 +13,6 @@ const Layout = () => {
     const saved = localStorage.getItem('theme_preference');
     return saved || 'light';
   });
-
-  useEffect(() => {
-    localStorage.setItem('sidebar_collapsed', JSON.stringify(isCollapsed));
-  }, [isCollapsed]);
 
   useEffect(() => {
     if (theme === 'dark') {
@@ -58,8 +47,6 @@ const Layout = () => {
     <div className="flex h-screen w-screen overflow-hidden bg-slate-50 text-slate-800 dark:bg-dark-300 dark:text-slate-100 transition-colors">
       {/* Sidebar */}
       <Sidebar 
-        isCollapsed={isCollapsed} 
-        setIsCollapsed={setIsCollapsed} 
         isMobileOpen={isMobileOpen}
         setIsMobileOpen={setIsMobileOpen}
       />
